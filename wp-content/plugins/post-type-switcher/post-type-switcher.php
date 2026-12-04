@@ -18,8 +18,7 @@
  * Text Domain:       post-type-switcher
  * Requires at least: 6.6
  * Requires PHP:      8.0
- * Tested up to:      7.1
- * Version:           4.1.1
+ * Version:           4.1.2
  */
 
 // Exit if accessed directly
@@ -100,9 +99,10 @@ final class Post_Type_Switcher {
 		// Default to "post_type" column being hidden
 		add_filter( 'default_hidden_columns', array( $this, 'default_hidden_columns' ) );
 
-		// Add UI to "Publish" metabox
+		// Add UI to post and attachment submit boxes
 		add_action( 'admin_head',                  array( $this, 'admin_head'        ) );
 		add_action( 'post_submitbox_misc_actions', array( $this, 'metabox'           ) );
+		add_action( 'attachment_submitbox_misc_actions', array( $this, 'metabox' ) );
 		add_action( 'quick_edit_custom_box',       array( $this, 'quick_edit'        ) );
 		add_action( 'bulk_edit_custom_box',        array( $this, 'quick_edit_bulk'   ) );
 		add_action( 'admin_enqueue_scripts',       array( $this, 'quick_edit_script' ) );
@@ -488,7 +488,7 @@ final class Post_Type_Switcher {
 		$original_post_type = get_post_type( $post_id );
 
 		// Update the post type
-		$this->set_post_type( $post_id, $post_type );
+		$updated = $this->set_post_type( $post_id, $post_type );
 
 		/**
 		 * Allow actions after post type switch
@@ -499,7 +499,9 @@ final class Post_Type_Switcher {
 		 * @param $post_type The old post type
 		 * @param $post_id The post ID
 		 */
-		do_action( 'post_type_after_switch', $post_type, $original_post_type, $post_id );
+		if ( ! empty( $updated ) ) {
+			do_action( 'post_type_after_switch', $post_type, $original_post_type, $post_id );
+		}
 
 		// Redirect
 		wp_safe_redirect( get_edit_post_link( $post_id, 'raw' ) );
@@ -507,7 +509,7 @@ final class Post_Type_Switcher {
 	}
 
 	/**
-	 * Override post_type in wp_insert_post()
+	 * Override post data in wp_insert_post()
 	 *
 	 * We do a bunch of sanity checks here, to make sure we're only changing the
 	 * post type when the user explicitly intends to.
@@ -519,6 +521,7 @@ final class Post_Type_Switcher {
 	 * - Check if revision or current post-type
 	 * - Check new post-type exists
 	 * - Check that user can publish posts of new type
+	 * - Normalize the status of converted attachments
 	 *
 	 * @since 2.0.0
 	 *
@@ -592,6 +595,11 @@ final class Post_Type_Switcher {
 			return $data;
 		}
 
+		// Normalize the status before updating the post type
+		if ( isset( $data['post_status'] ) ) {
+			$data['post_status'] = $this->get_updated_post_status( $data['post_status'], $postarr['post_type'], $post_type );
+		}
+
 		// Update post type
 		$data['post_type'] = $post_type;
 
@@ -636,14 +644,6 @@ final class Post_Type_Switcher {
 				WHERE 	element_id = %d
 			", $post_id ) );
 
-			// Update translation grouping element types
-			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- WPML provides no public API for these translation relationships.
-			$wpdb->update(
-				$wpdb->prefix . 'icl_translations',
-				array( 'element_type' => 'post_' . $post_type ),
-				array( 'trid'		  => $trid )
-			);
-
 			// Retrieve other posts that are sibling translations
 			// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- WPML provides no public API for these translation relationships.
 			$translation_items = $wpdb->get_col( $wpdb->prepare( "
@@ -657,9 +657,29 @@ final class Post_Type_Switcher {
 				return;
 			}
 
-			// Update post type of sibling translations
+			// Update sibling post types and their translation records together.
 			foreach ( $translation_items as $_post_id ) {
-				$this->set_post_type( $_post_id, $post_type );
+				$_post_id          = absint( $_post_id );
+				$is_primary_post   = ( absint( $post_id ) === $_post_id );
+				$current_post_type = get_post_type( $_post_id );
+				$updated           = ( $post_type === $current_post_type )
+					? 1
+					: $this->set_post_type( $_post_id, $post_type );
+
+				// The primary post is already committed by AJAX or pending in the outer form save.
+				if ( empty( $updated ) && ! $is_primary_post ) {
+					continue;
+				}
+
+				// phpcs:ignore WordPress.DB.DirectDatabaseQuery.DirectQuery, WordPress.DB.DirectDatabaseQuery.NoCaching -- WPML provides no public API for these translation relationships.
+				$wpdb->update(
+					$wpdb->prefix . 'icl_translations',
+					array( 'element_type' => 'post_' . $post_type ),
+					array(
+						'trid'       => $trid,
+						'element_id' => $_post_id,
+					)
+				);
 			}
 		}
 	}
@@ -863,19 +883,34 @@ final class Post_Type_Switcher {
 	 */
 	private function set_post_type( $post_id = 0, $post_type = '' ) {
 
-		// Get the current/previous post_type
-		$current  = get_post_type( $post_id );
+		// Get the current post type and raw status
+		$current        = get_post_type( $post_id );
+		$current_status = get_post_field( 'post_status', $post_id, 'raw' );
 
 		// Try to get original & previous
 		$original = get_post_meta( $post_id, 'pts_original_type', true );
 		$previous = get_post_meta( $post_id, 'pts_previous_type', true );
 
-		// Try to set the post type
-		$retval   = set_post_type( $post_id, $post_type );
+		// Normalize status before changing type so both fields persist together.
+		$updated_status = ( false !== $current )
+			? $this->get_updated_post_status( $current_status, $current, $post_type )
+			: $current_status;
+
+		if ( $updated_status !== $current_status ) {
+			$updated_post = wp_update_post(
+				array(
+					'ID'          => $post_id,
+					'post_type'   => $post_type,
+					'post_status' => $updated_status,
+				)
+			);
+			$retval       = empty( $updated_post ) ? 0 : 1;
+		} else {
+			$retval = set_post_type( $post_id, $post_type );
+		}
 
 		// Maybe stash the current/previous in meta
-		if ( ! empty( $retval ) ) {
-
+		if ( ! empty( $retval ) && false !== $current ) {
 			// Only add the original type once
 			if ( empty( $original ) ) {
 				add_post_meta( $post_id, 'pts_original_type', $current );
@@ -900,6 +935,25 @@ final class Post_Type_Switcher {
 	}
 
 	/**
+	 * Return the status to use after switching a post type.
+	 *
+	 * @param string $post_status      Current post status.
+	 * @param string $post_type        Current post type.
+	 * @param string $updated_post_type New post type.
+	 *
+	 * @return string Updated post status.
+	 */
+	private function get_updated_post_status( $post_status, $post_type, $updated_post_type ) {
+
+		// Attachment inheritance is not valid for ordinary post types
+		if ( 'attachment' === $post_type && 'attachment' !== $updated_post_type && 'inherit' === $post_status ) {
+			return 'draft';
+		}
+
+		return $post_status;
+	}
+
+	/**
 	 * Get switchable post type objects, based on post-type arguments.
 	 *
 	 * @since 3.2.0
@@ -913,7 +967,7 @@ final class Post_Type_Switcher {
 		// Get switchable types
 		$types = get_post_types( $this->get_post_type_args(), $output );
 
-		// Unset attachment types, since support seems to be broken
+		// Keep attachments source-only because ordinary posts lack media invariants
 		if ( isset( $types['attachment'] ) ) {
 			unset( $types['attachment'] );
 		}

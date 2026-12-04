@@ -9,8 +9,8 @@ Contributors:      johnjamesjacoby, beatpanda, norcross
 Tags:              post, page, type, types, post type
 Requires PHP:      8.0
 Requires at least: 6.6
-Tested up to:      7.1
-Stable tag:        4.1.1
+Tested up to:      7.2
+Stable tag:        4.1.2
 
 A simple way to change a post's type in WordPress
 
@@ -26,8 +26,9 @@ The plugin can convert nearly every combination of posts, pages, and even custom
 * Post to Page
 * Post to Custom
 * Custom to Custom
+* Media to Post, Page, or Custom
 
-As of 3.0.0, support for switching to or from Attachments was removed. This may come back in a subsequent version.
+Attachments can be switched to another supported post type from the extended Edit Media screen. A converted attachment with WordPress's normal `inherit` status becomes a draft so it remains available in the target post type. Attachment is not available as a target because ordinary posts do not have the file, MIME type, and metadata that WordPress expects from media items.
 
 Invisible post types, such as revisions, menus, etc., are purposely excluded. But, if you need to access invisible post types, you can adjust the boundaries using the 'pts_post_type_filter' filter.
 
@@ -64,7 +65,7 @@ With Block Editor support (thanks to Daniel Bachhuber) you can switch between po
 You need to selectively change a post's type from one to another.
 
 = Does this ruin my taxonomy associations? =
-It should not. This plugin only changes the 'post_type' property of a post.
+It should not. This plugin preserves taxonomy associations while changing a post's type. When an attachment uses WordPress's internal `inherit` status, converting it to another type also changes its status to `draft` so the converted item remains editable.
 
 = Does this ruin block-editor content? =
 It should not. Be careful when editing HTML content while switching between editor types!
@@ -92,6 +93,11 @@ Use [GitHub Discussions](https://github.com/JJJ/post-type-switcher/discussions) 
 3. "Post Type" chooser in the Block Editor.
 
 == Changelog ==
+
+= 4.1.2 =
+* Restore Attachment as a source post type while keeping it excluded from target lists.
+* Keep WPML attachment switches consistent.
+* Declare compatibility with WordPress 7.2.
 
 = 4.1.1 =
 * Restore the Block Editor interface by declaring all required WordPress script dependencies
